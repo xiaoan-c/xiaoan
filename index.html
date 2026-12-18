@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <title>iOS Vision Tracker</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@latest/dist/coco-ssd.min.js"></script>
+    <style>
+        body { margin: 0; padding: 0; background-color: #000; overflow: hidden; font-family: monospace; }
+        #container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+        video { position: absolute; width: 100%; height: 100%; object-fit: cover; }
+        canvas { position: absolute; width: 100%; height: 100%; z-index: 10; }
+        #startBtn {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            padding: 15px 30px; font-size: 18px; color: #0f0; background: rgba(0, 0, 0, 0.8);
+            border: 2px solid #0f0; border-radius: 8px; z-index: 20;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+        <button id="startBtn">点击启动 AI 识别</button>
+    </div>
+    <script>
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('overlay');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        let model = null;
+
+        startBtn.addEventListener('click', async () => {
+            startBtn.innerText = "正在加载模型...";
+            try {
+                if (!model) model = await cocoSsd.load();
+                startBtn.style.display = 'none';
+                await setupCamera();
+                detectFrame();
+            } catch (e) {
+                startBtn.innerText = "加载失败，请检查网络和权限";
+                console.error(e);
+            }
+        });
+
+        async function setupCamera() {
+            // 在 iOS 上，尝试获取后置摄像头
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'environment' },
+                audio: false
+            });
+            video.srcObject = stream;
+            return new Promise((resolve) => {
+                video.onloadedmetadata = () => { video.play(); resolve(video); };
+            });
+        }
+
+        async function detectFrame() {
+            if (video.readyState === 4 && model) {
+                if (canvas.width !== video.videoWidth) {
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                }
+                const predictions = await model.detect(video);
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                predictions.forEach(p => {
+                    if (p.class === 'person') drawESP(p.bbox, p.score);
+                });
+            }
+            requestAnimationFrame(detectFrame);
+        }
+
+        function drawESP(bbox, score) {
+            const [x, y, w, h] = bbox;
+            ctx.strokeStyle = '#FF0000';
+            ctx.lineWidth = 4;
+            ctx.strokeRect(x, y, w, h);
+            
+            ctx.fillStyle = '#FF0000';
+            ctx.font = 'bold 24px monospace';
+            ctx.fillText(`HUMAN ${score.toFixed(2)}`, x, y - 15);
+
+            // 准星
+            const cx = x + w / 2, cy = y + h / 2;
+            ctx.beginPath();
+            ctx.moveTo(cx - 15, cy); ctx.lineTo(cx + 15, cy);
+            ctx.moveTo(cx, cy - 15); ctx.lineTo(cx, cy + 15);
+            ctx.stroke();
+        }
+    </script>
+</body>
+</html>
