@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>iOS Vision ESP Tracker</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden; font-family:monospace; }
+  #container { position:fixed; inset:0; background:#000; }
+  video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; z-index:10; pointer-events:none; }
+  #startBtn {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    padding:14px 26px; font-size:17px; color:#0f0; background:rgba(0,0,0,.85);
+    border:2px solid #0f0; border-radius:8px; z-index:20;
+  }
+  #status {
+    position:absolute; top:16px; left:50%; transform:translateX(-50%);
+    color:#0f0; background:rgba(0,0,0,.7); padding:8px 14px; border-radius:6px;
+    font-size:14px; z-index:20; text-align:center; max-width:90%;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="webcam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="status">点击下方按钮启动摄像头与识别</div>
+  <button id="startBtn">启动摄像头</button>
+</div>
+
+<script>
+const video = document.getElementById('webcam');
+const canvas = document.getElementById('overlay');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const statusEl = document.getElementById('status');
+
+let model = null;
+let running = false;
+let lastDetect = 0;
+
+function setStatus(msg) {
+  statusEl.style.display = 'block';
+  statusEl.innerText = msg;
+}
+
+function loadScript(urls, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    let idx = 0;
+    function tryNext() {
+      if (idx >= urls.length) return reject(new Error('所有CDN均加载失败'));
+      const url = urls[idx++];
+      const s = document.createElement('script');
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          s.remove();
+          tryNext();
+        }
+      }, timeoutMs);
+      s.src = url;
+      s.onload = () => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(url);
+        }
+      };
+      s.onerror = () => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          s.remove();
+          tryNext();
+        }
+      };
+      document.head.appendChild(s);
+    }
+    tryNext();
+  });
+}
+
+async function openCamera() {
+  const constraints = {
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  };
+  const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  video.srcObject = stream;
+  await new Promise(resolve => {
+    if (video.readyState >= 1) return resolve();
+    video.onloadedmetadata = resolve;
+  });
+  await video.play();
+}
+
+async function loadModel() {
+  setStatus('1/3 正在加载 TFJS 引擎...');
+  await loadScript([
+    'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.14.0/dist/tf.min.js',
+    'https://fastly.jsdelivr.net/npm/@tensorflow/tfjs@4.14.0/dist/tf.min.js',
+    'https://unpkg.com/@tensorflow/tfjs@4.14.0/dist/tf.min.js'
+  ]);
+
+  setStatus('2/3 正在加载人体检测库...');
+  await loadScript([
+    'https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js',
+    'https://fastly.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js',
+    'https://unpkg.com/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js'
+  ]);
+
+  if (window.tf) {
+    try {
+      await tf.setBackend('cpu');
+      await tf.ready();
+    } catch (e) {
+      console.warn('CPU backend warning:', e);
+    }
+  }
+
+  setStatus('3/3 正在下载 AI 模型（约5MB）...');
+  const loadPromise = cocoSsd.load({ base: 'lite_mobilenet_v2' });
+  const timeoutPromise = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('模型下载超时：请切全局VPN节点（美/日/新），或检查 storage.googleapis.com 是否被拦')), 25000)
+  );
+  model = await Promise.race([loadPromise, timeoutPromise]);
+  setStatus('模型就绪，开始检测');
+  setTimeout(() => { statusEl.style.display = 'none'; }, 1200);
+}
+
+startBtn.addEventListener('click', async () => {
+  if (running) return;
+  running = true;
+  startBtn.style.display = 'none';
+  try {
+    setStatus('正在打开摄像头...');
+    await openCamera();
+
+    if (!model) {
+      await loadModel();
+    }
+
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
+    }
+    detectLoop();
+  } catch (err) {
+    console.error(err);
+    setStatus('出错: ' + err.message);
+    startBtn.style.display = 'block';
+    startBtn.innerText = '重试';
+    running = false;
+  }
+});
+
+async function detectLoop() {
+  const now = performance.now();
+  if (now - lastDetect > 250 && model && video.readyState >= 2) {
+    lastDetect = now;
+    try {
+      const preds = await model.detect(video, 10, 0.45);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      preds.forEach(p => {
+        if (p.class === 'person') {
+          drawESP(p.bbox, p.score);
+        }
+      });
+    } catch (e) {
+      console.warn(e);
+    }
+  }
+  requestAnimationFrame(detectLoop);
+}
+
+function drawESP(bbox, score) {
+  const [x, y, w, h] = bbox;
+  ctx.strokeStyle = '#FF0000';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(x, y, w, h);
+
+  const len = Math.min(w, h) * 0.2;
+  ctx.beginPath();
+  ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+  ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+  ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+  ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+  ctx.stroke();
+
+  const cx = x + w / 2, cy = y + h / 2, s = 12;
+  ctx.beginPath();
+  ctx.moveTo(cx - s, cy); ctx.lineTo(cx + s, cy);
+  ctx.moveTo(cx, cy - s); ctx.lineTo(cx, cy + s);
+  ctx.stroke();
+
+  ctx.fillStyle = '#FF0000';
+  ctx.font = 'bold 20px monospace';
+  ctx.fillText('TARGET ' + (score || 0).toFixed(2), x, Math.max(20, y - 10));
+}
+</script>
+</body>
+</html>
